@@ -1,0 +1,5 @@
+auto-push.log
+auto-push.sh
+*.log
+.DS_Store
+__pycache__/
