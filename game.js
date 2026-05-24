@@ -67,6 +67,20 @@ const SND_TURN_RATE     = 0.18;
 const LIGHTNING_WARN_SEC = 3.0;
 const TAIL_REGROW_SEC    = 1.6;
 
+// level-end transition
+const LEVEL_END_TRIGGER_S = 1.0;    // seconds after song ends before wall slides in
+const LEVEL_END_WALL_PPS  = 320;    // wall pixels-per-second
+const LEVEL_END_FADE_S    = 1.8;    // music fade duration
+const LEVEL_END_HOLD_S    = 0.6;    // black-screen hold before splash appears
+
+// lightning barrages — finale + guitar solo
+const FINALE_LEAD_S       = 5.0;    // start finale barrage this many seconds before song end
+const FINALE_BOLT_INT     = 0.20;   // seconds between cosmetic bolts (finale + solo)
+// Master of Puppets — Kirk Hammett solo, from music_meta.json palette switches.
+// Solo runs roughly 5:28 → 6:04 (palette 3 section starting at 328s).
+const SOLO_START_S        = 328.0;
+const SOLO_END_S          = 392.0;
+
 // cell codes
 const EMPTY = 0, WALL = 1, PILLAR = 2, PELLET = 4, BONUS = 5;
 const SOLID = new Set([WALL, PILLAR]);
@@ -1220,8 +1234,26 @@ class Game {
     this.lastTime = performance.now();
     this.now = 0;     // monotonic seconds since music started, or 0
 
-    // victory wall
+    // victory wall (legacy single-tile gate at songLen-8 — DISABLED; replaced
+    // by the level-end transition at songLen+1 below). Fields kept to avoid
+    // wider churn; updateVictoryWall is now a no-op.
     this.victoryX = null; this.victoryY = 0; this.victoryWon = false;
+
+    // ── level-end transition (level 1 → 2) ──
+    // Fires `songLen + 1s` after music start: a thick black wall slides in
+    // from the right at WALL_PX_PER_SEC, the music fades over LEVEL_END_FADE_S,
+    // snake is "absorbed" as the wall passes through it. After the wall
+    // covers the whole screen plus LEVEL_END_HOLD_S, levelEndDone flips and
+    // the boot poller swaps the splash to LEVEL 2.
+    this.levelEnding   = false;
+    this.levelEndingT  = 0;
+    this.levelEndWallX = 0;
+    this.levelEndDone  = false;
+
+    // finale barrage (last FINALE_LEAD_S of the song through level-end trigger)
+    this.finaleActive    = false;
+    this.finaleNextBolt  = 0;
+    this.soloRtlSpawned  = false;   // guarantee one RTL powerup in the solo
 
     // ── sprite atlases (loaded async from sprites/*.png — these are
     //     pixel-identical dumps from the desktop pygame build) ──
@@ -1378,10 +1410,36 @@ class Game {
     this.setDifficulty(next);
   }
 
+  // Dev: jump to N seconds before the song ends. Used by `]` key and the
+  // ?dev=1 SKIP button to test the level-end transition without sitting
+  // through the whole song. Also advances lightningIdx past anything that
+  // would otherwise stack into the skip window.
+  debugSkipToEnd(secondsBeforeEnd = 5) {
+    this._debugSkipTo(this.songLen - secondsBeforeEnd);
+  }
+  // Dev: jump to a couple of seconds before the guitar solo so the barrage
+  // kicks in immediately. Bound to `[` and a button when ?dev=1.
+  debugSkipToSolo(secondsBeforeSolo = 2) {
+    this._debugSkipTo(SOLO_START_S - secondsBeforeSolo);
+  }
+  _debugSkipTo(targetSec) {
+    if (!this.started || this.gameOver) return;
+    const target = Math.max(0, targetSec);
+    this.musicStartedAt = performance.now() / 1000 - target;
+    try { this.music.mop.currentTime = target; } catch (e) {}
+    // rewind or fast-forward the lightning cursor to match
+    this.lightningIdx = 0;
+    while (this.lightningIdx < this.lightningTriggers.length &&
+           this.lightningTriggers[this.lightningIdx] < target) {
+      this.lightningIdx++;
+    }
+  }
+
   reset() {
     // STOP all music before tearing down state — otherwise the death track
-    // (fwtbt) keeps playing on top of the restarted gameplay track.
-    try { this.music.mop.pause();   this.music.mop.currentTime   = 0; } catch (e) {}
+    // (fwtbt) keeps playing on top of the restarted gameplay track. Restore
+    // mop volume in case the level-end fade left it at 0.
+    try { this.music.mop.pause();   this.music.mop.currentTime   = 0; this.music.mop.volume = 0.7; } catch (e) {}
     try { this.music.fwtbt.pause(); this.music.fwtbt.currentTime = 0; } catch (e) {}
     const carry = {
       aiMode: this.aiMode, muted: this.muted, highScore: this.highScore,
@@ -1404,6 +1462,8 @@ class Game {
     if (!down) return;
     if (k === 'p') this.cycleDifficulty();
     else if (k === 'r') { this.reset(); this.start(); }
+    else if (k === ']') this.debugSkipToEnd();   // dev: jump near end of song
+    else if (k === '[') this.debugSkipToSolo();  // dev: jump to guitar solo
     else if (k === 'm') { this.muted = !this.muted; this.applyMute(); }
     else if (k === ' ') { this.paused = !this.paused; this.applyPause(); ev.preventDefault(); }
     else if (k === 'x' || k === 'f') {
@@ -1451,6 +1511,14 @@ class Game {
       if (this.music.fwtbt.paused) { this.music.fwtbt.currentTime = 0; this.music.fwtbt.play().catch(()=>{}); }
     }
     if (!this.started || this.paused || this.gameOver) return;
+    // While the level-end wall is moving, freeze normal gameplay but keep
+    // the wall + audio fade advancing (handled in updateLevelEnd).
+    if (this.levelEnding) { this.updateLevelEnd(dt); return; }
+    // Otherwise tick once to maybe enter level-end this frame, and run the
+    // finale barrage while we're in its window.
+    this.updateFinale(dt);
+    this.updateLevelEnd(dt);
+    if (this.levelEnding) return;
     // smooth head interp (lerp at ~22 units/sec)
     const k = Math.min(1, dt * 22);
     this.displayY   += (this.headY   - this.displayY)   * k;
@@ -1458,7 +1526,7 @@ class Game {
     // age explosions
     this.explosions = this.explosions.filter(e => (e.a += dt) < 1);
     // section palette
-    if (this.musicStartedAt > 0) {
+    if (this.started) {
       const elapsed = (performance.now() / 1000 - this.musicStartedAt) % this.songLen;
       let idx = this.sections[0][1];
       for (const [t, p] of this.sections) { if (t <= elapsed) idx = p; else break; }
@@ -1805,7 +1873,7 @@ class Game {
   // reset the cursor so subsequent plays stay in sync.
   lightningWarn() {
     if (!this.lightningTriggers.length || this.lightningIdx >= this.lightningTriggers.length) return 0;
-    if (this.musicStartedAt <= 0) return 0;
+    if (!this.started) return 0;
     const elapsed = (performance.now() / 1000 - this.musicStartedAt) % this.songLen;
     const nxt = this.lightningTriggers[this.lightningIdx];
     if (elapsed > nxt) return 0;
@@ -1813,7 +1881,7 @@ class Game {
     return gap >= LIGHTNING_WARN_SEC ? 0 : 1 - gap / LIGHTNING_WARN_SEC;
   }
   spawnLightning(dt) {
-    if (!this.lightningTriggers.length || this.musicStartedAt <= 0) return;
+    if (!this.lightningTriggers.length || !this.started) return;
     if (this.lightningIdx >= this.lightningTriggers.length) return;
     const elapsed = (performance.now() / 1000 - this.musicStartedAt) % this.songLen;
     // wrap
@@ -1838,13 +1906,66 @@ class Game {
       b.update(dt);
       if (!b.struck && b.age >= b.preFlash) {
         b.struck = true;
-        this.strikeTail(b.tgtX);
-        this.screenFlash = 1;
+        // Cosmetic bolts (finale barrage) flash + look pretty but don't
+        // chop the tail — we don't want the climax to accidentally kill
+        // the snake before the level-end wall arrives.
+        if (!b.cosmetic) this.strikeTail(b.tgtX);
+        this.screenFlash = b.cosmetic ? Math.max(this.screenFlash, 0.65) : 1;
       }
     }
     this.lightning = this.lightning.filter(b => b.alive);
     for (const d of this.debris) d.update(dt);
     this.debris = this.debris.filter(d => d.alive);
+  }
+
+  // ──── lightning barrages (guitar solo + finale) ────
+  // Fires cosmetic bolts at FINALE_BOLT_INT cadence inside two windows:
+  //   - the Kirk Hammett solo (SOLO_START_S → SOLO_END_S)
+  //   - the last FINALE_LEAD_S of the song through the level-end trigger
+  // Cosmetic bolts pulse screenFlash but don't chop the tail — we want the
+  // climax to feel chaotic without accidentally killing the snake.
+  updateFinale(dt) {
+    if (!this.started || this.gameOver || this.levelEnding) return;
+    const elapsed = performance.now() / 1000 - this.musicStartedAt;
+    const inFinale = elapsed >= (this.songLen - FINALE_LEAD_S) &&
+                     elapsed <  (this.songLen + LEVEL_END_TRIGGER_S);
+    const inSolo   = elapsed >= SOLO_START_S && elapsed < SOLO_END_S;
+    // Drop one guaranteed Ride The Lightning powerup at the start of the solo
+    // (extra spawn — doesn't disturb the normal RTL_INTERVAL cadence).
+    if (inSolo && !this.soloRtlSpawned) {
+      this.soloRtlSpawned = true;
+      this.spawnRtlPowerup();
+    }
+    if (!(inFinale || inSolo)) {
+      if (this.finaleActive) this.finaleActive = false;   // exit cleanly
+      return;
+    }
+    if (!this.finaleActive) { this.finaleActive = true; this.finaleNextBolt = 0; }
+    this.finaleNextBolt -= dt;
+    while (this.finaleNextBolt <= 0) {
+      this.fireFinaleBolt();
+      this.finaleNextBolt += FINALE_BOLT_INT;
+    }
+  }
+  // Force-spawn a Ride The Lightning powerup at the right edge.  Used by
+  // updateFinale to drop one in at the start of the solo.
+  spawnRtlPowerup() {
+    const ceiling = this.world.ceiling, floor = this.world.floor;
+    if (floor - ceiling < 3) return;
+    const yt = randInt(ceiling + 2, Math.max(ceiling + 2, floor - 2));
+    this.powerups.push(new Powerup(SCREEN_W + TILE, (yt + 0.5) * TILE, 'rtl'));
+  }
+
+  fireFinaleBolt() {
+    const srcX = rand(0, SCREEN_W);
+    const tgtX = rand(0, SCREEN_W);
+    const bolt = new Lightning(srcX, 0, tgtX);
+    bolt.cosmetic = true;
+    bolt.preFlash = 0.04;
+    bolt.lifetime = 0.40;
+    this.lightning.push(bolt);
+    // briefly nudge the screen flash so it pulses with the barrage
+    this.screenFlash = Math.max(this.screenFlash, 0.55);
   }
   strikeTail(tgtX) {
     const col = (tgtX / TILE) | 0;
@@ -1985,20 +2106,37 @@ class Game {
     }
   }
 
-  // ──── victory wall ────
-  updateVictoryWall(dt) {
-    if (this.victoryWon || this.musicStartedAt <= 0) return;
-    const elapsed = (performance.now() / 1000 - this.musicStartedAt) % this.songLen;
-    if (this.victoryX === null && elapsed > this.songLen - 8) {
-      this.victoryX = SCREEN_W + 64;
-      this.victoryY = this.headY;
+  // ──── victory wall (legacy — disabled, see level-end below) ────
+  updateVictoryWall(dt) { /* replaced by updateLevelEnd */ }
+
+  // ──── level-end transition (level 1 → 2) ────
+  updateLevelEnd(dt) {
+    // Don't use musicStartedAt > 0 as a "music has started" sentinel here:
+    // debugSkipToEnd back-dates musicStartedAt to a negative value to fast-
+    // forward the elapsed-time math, which would incorrectly trip the guard.
+    if (!this.started || this.gameOver) return;
+    const elapsed = performance.now() / 1000 - this.musicStartedAt;
+    if (!this.levelEnding) {
+      if (elapsed < this.songLen + LEVEL_END_TRIGGER_S) return;
+      this.levelEnding = true;
+      this.levelEndingT = 0;
+      this.levelEndWallX = SCREEN_W + 32;
+      if (this.music.mop) this.music.mop.loop = false;
+      // drop any in-flight finale bolts so they don't freeze visible behind the wall
+      this.lightning = [];
+      return;
     }
-    if (this.victoryX === null) return;
-    this.victoryX -= (TILE / SCROLL_SEC) * dt;
-    const hl = this.headCol * TILE, hr = hl + TILE;
-    if (hl < this.victoryX + TILE && hr > this.victoryX) {
-      if (this.headY === this.victoryY) { this.victoryWon = true; this.endGame('victory'); }
-      else this.wallHit();
+    this.levelEndingT += dt;
+    this.levelEndWallX -= LEVEL_END_WALL_PPS * dt;
+    if (this.music.mop && !this.muted) {
+      const v = Math.max(0, 0.7 * (1 - this.levelEndingT / LEVEL_END_FADE_S));
+      this.music.mop.volume = v;
+      if (v === 0 && !this.music.mop.paused) this.music.mop.pause();
+    }
+    // wall covers entire screen + held → splash trigger
+    if (this.levelEndWallX <= -32 && !this.levelEndDone) {
+      this._levelEndHoldT = (this._levelEndHoldT || 0) + dt;
+      if (this._levelEndHoldT >= LEVEL_END_HOLD_S) this.levelEndDone = true;
     }
   }
 
@@ -2450,8 +2588,34 @@ class Game {
       ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic';
     }
     if (this.gameOver) this.drawCredits();
+    if (this.levelEnding) this.drawLevelEnd();
   }
 
+  // ──── level-end overlay ────
+  // Thick black wall sliding in from the right with a glowing red edge.
+  // Snake stays at HEAD_COL — wall scrolls through it, so visually it gets
+  // "absorbed" with no skill required.
+  drawLevelEnd() {
+    const ctx = this.ctx;
+    const wx = Math.max(-32, Math.round(this.levelEndWallX));
+    // body
+    ctx.fillStyle = '#000';
+    ctx.fillRect(wx, 0, SCREEN_W - wx + 32, SCREEN_H);
+    // glow band behind the leading edge
+    if (wx > -60 && wx < SCREEN_W) {
+      const grad = ctx.createLinearGradient(wx - 80, 0, wx, 0);
+      grad.addColorStop(0, 'rgba(255, 64, 64, 0)');
+      grad.addColorStop(1, 'rgba(255, 64, 64, 0.55)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(wx - 80, 0, 80, SCREEN_H);
+      // sharp red leading line
+      ctx.strokeStyle = '#ff4040';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(wx, 0); ctx.lineTo(wx, SCREEN_H);
+      ctx.stroke();
+    }
+  }
 
   drawCredits() {
     // Match desktop:
@@ -2539,7 +2703,7 @@ class Game {
   loop(t) {
     const dt = Math.min(0.1, (t - this.lastTime) / 1000);
     this.lastTime = t;
-    this.now = this.musicStartedAt > 0
+    this.now = this.started
       ? performance.now() / 1000 - this.musicStartedAt
       : t / 1000;
     // continuous player input (for hold-to-move feel)
@@ -2766,6 +2930,68 @@ function shuffle(arr) {
     }
     lastGameOver = game.gameOver;
   }, 200);
+
+  // ── level-end → LEVEL 2 splash ──
+  // When updateLevelEnd sets levelEndDone, swap the splash overlay to a
+  // "LEVEL 2 — COMING SOON" message. Tap to restart level 1.
+  const beginEl  = document.getElementById('begin');
+  const titleEl  = overlay.querySelector('h1');
+  const originalTitle = titleEl ? titleEl.textContent : '';
+  const originalBegin = beginEl ? beginEl.textContent : 'CLICK / TAP TO BEGIN';
+  let level2Shown = false;
+  const showLevel2Splash = () => {
+    if (level2Shown) return;
+    level2Shown = true;
+    if (titleEl) titleEl.textContent = 'L E V E L   2';
+    if (beginEl) beginEl.textContent = 'COMING SOON — TAP TO REPLAY LEVEL 1';
+    overlay.classList.remove('hidden');
+  };
+  const resetSplashCopy = () => {
+    if (titleEl) titleEl.textContent = originalTitle;
+    if (beginEl) beginEl.textContent = originalBegin;
+    level2Shown = false;
+  };
+  setInterval(() => {
+    if (game.levelEndDone && !level2Shown) showLevel2Splash();
+  }, 150);
+  // Wrap the begin handler so that when the splash is showing the level-2
+  // copy, a tap restarts level 1 from scratch instead of just hiding the
+  // overlay over a finished game.
+  overlay.addEventListener('click', () => {
+    if (level2Shown) {
+      resetSplashCopy();
+      game.reset();
+      game.start();
+    }
+  });
+  overlay.addEventListener('touchstart', () => {
+    if (level2Shown) {
+      resetSplashCopy();
+      game.reset();
+      game.start();
+    }
+  }, { passive: true });
+
+  // ── dev mode (URL ?dev=1) ──
+  // Adds body.dev so dev-only UI (SKIP button) becomes visible. The `]`
+  // keyboard shortcut works regardless — this is a LAN-only dev box so
+  // discoverability isn't a concern.
+  if (new URLSearchParams(location.search).get('dev') === '1') {
+    document.body.classList.add('dev');
+    // Dev mode also stashes the live Game instance on window so the bots
+    // in bots/*.js can introspect/poke state via page.evaluate. Never set
+    // unless ?dev=1 — we don't want it on real visitors.
+    window.__game = game;
+  }
+  const wireDevBtn = (id, fn) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const handler = (ev) => { ev.preventDefault(); fn(); };
+    el.addEventListener('click', handler);
+    el.addEventListener('touchstart', handler, { passive: false });
+  };
+  wireDevBtn('btn-skip', () => game.debugSkipToEnd());
+  wireDevBtn('btn-solo', () => game.debugSkipToSolo());
 
   // input wiring
   window.addEventListener('keydown', (ev) => game.onKey(ev, true));

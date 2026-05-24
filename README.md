@@ -67,6 +67,31 @@ No server-side state. Clearing browser storage wipes the board.
 
 Only player (non-demo) runs qualify for the leaderboard.
 
+## Dev bots
+
+`bots/` contains four playwright-driven smoke tests:
+
+| Bot | What it checks | Pass criterion |
+|-----|----------------|----------------|
+| `survive.js` | 5 AI seeds run with `debugSkipToEnd(5)`, must reach LEVEL 2 splash | 5/5 reach `levelEndDone` |
+| `visual.js`  | Screenshot 3 early frames (seed=1337), pixelmatch vs baseline | <2% pixels differ |
+| `perf.js`    | Sample RAF intervals for 8s | p50 ≤ 22ms, p95 ≤ 40ms |
+| `fuzz.js`    | Random keyboard input for 12s | no pageerrors, game state intact |
+
+Run individually (`node bots/survive.js`) or `bots/run-all.sh`. Pass `--strict` to make the runner exit non-zero on any failure. Baseline visual frames: `UPDATE_BASELINE=1 node bots/visual.js`.
+
+All bots load the dev URL with `?dev=1`, which exposes `window.__game` so they can introspect/poke live state via `page.evaluate`.
+
+## Dev-only level-1 skip
+
+- `]` key — jumps to 5 seconds before song end (fires the level-end transition without sitting through 8 min of Master of Puppets).
+- `?dev=1` URL — adds a `SKIP TO END` button top-right (mirrors `]`).
+- Also exposes `window.__game` for the bots.
+
+## End-of-level mechanic
+
+At `songLen + 1s` (set in `LEVEL_END_TRIGGER_S`), a thick black wall with a red glowing edge slides in from the right at `LEVEL_END_WALL_PPS` px/s. The snake is absorbed (no skill check), music fades over `LEVEL_END_FADE_S`. Once the wall covers the screen + `LEVEL_END_HOLD_S` hold, the splash overlay swaps to "L E V E L 2 — COMING SOON — TAP TO REPLAY LEVEL 1". Tapping restarts level 1. Level 2 itself isn't built yet.
+
 ## Refreshing sprites
 
 If you edit `games/snake_pygame.py` graphics, re-export PNGs:

@@ -196,6 +196,19 @@
     #touch #btn-restart,
     #touch #btn-pause { display: none !important; }
   }
+  /* Dev-only debug buttons (?dev=1). Stacked top-right. */
+  .btn-dev {
+    position: fixed; right: 10px;
+    padding: 6px 12px; font-size: 11px; font-weight: bold;
+    background: rgba(40,40,50,0.7);
+    border-radius: 8px; letter-spacing: 0.1em;
+    cursor: pointer; z-index: 8; display: none;
+    user-select: none; -webkit-user-select: none;
+    font-family: inherit; border-width: 2px; border-style: solid;
+  }
+  #btn-skip { top: 32px; color: #ff4040; border-color: rgba(255, 64, 64, 0.7); }
+  #btn-solo { top: 72px; color: #ffb43c; border-color: rgba(255, 180, 60, 0.7); }
+  body.dev .btn-dev { display: block; }
 </style>
 </head>
 <body>
@@ -230,6 +243,10 @@
   <div class="hint">▲▼ CYCLE  •  ◀▶ MOVE  •  TYPE A-Z  •  ENTER</div>
   <button id="entry-done">SUBMIT</button>
 </div>
+<!-- Dev debug buttons. Only visible when body.dev is set (URL ?dev=1).
+     Mirror keyboard shortcuts so we can test on touch without keys. -->
+<button id="btn-skip" class="btn-dev">⏭ SKIP TO END</button>
+<button id="btn-solo" class="btn-dev">🎸 SOLO</button>
 <div id="touch">
   <div id="dpad-up"    class="btn">▲</div>
   <div id="dpad-down"  class="btn">▼</div>
@@ -239,12 +256,15 @@
   <div id="btn-mode"   class="btn" data-diff="easy">EASY</div>
   <div id="btn-restart" class="btn">↻</div>
 </div>
-<audio id="mop"   src="mop.ogg"   preload="auto" loop></audio>
+<!-- mop is the level-1 gameplay track. NO loop attribute — the song must
+     END naturally so updateLevelEnd can detect songLen+1 and slide the wall
+     in. fwtbt keeps looping because it's the game-over track. -->
+<audio id="mop"   src="mop.ogg"   preload="auto"></audio>
 <audio id="fwtbt" src="fwtbt.ogg" preload="auto" loop></audio>
 <script>
   // cache-bust everything by appending a session-unique query string at load
   window.CACHE_BUST = '?cb=' + Date.now();
 </script>
-<script src="game.js?cb=11"></script>
+<script src="game.js?cb=15"></script>
 </body>
 </html>
